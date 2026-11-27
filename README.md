@@ -2,6 +2,10 @@
 
 # t3-extensions
 
+> [!WARNING]
+> **Stopped working on 25 Nov 2026. Do not use.**
+> T3 Code now ships with the Electron fuse `EnableNodeCliInspectArguments` turned off ([pingdotgg/t3code#43039](https://github.com/pingdotgg/t3code/pull/43039), commit [`cca1e3e`](https://github.com/pingdotgg/t3code/commit/cca1e3e1e7)). t3-extensions loads its host through the Node inspector, so it can no longer attach to the official app, and no setting on your Mac can turn the fuse back on.
+
 Add your own features to [T3 Code](https://t3.codes) ([source](https://github.com/pingdotgg/t3code)) on macOS, without forking it and without changing the installed app.
 
 An extension is a folder with some CSS, some JavaScript, or both. You drop it in `~/.t3/extensions`, and it runs inside the official T3 Code you already use, which keeps its auto-updates and its code signature. An **Extensions** menu and an **Extensions** item in Settings let you turn extensions on or off, add them, and remove them.
