@@ -36,7 +36,9 @@ else
   "$FALLBACK_NODE" "$CLI" launch --app "$APP" $T3EXT_LAUNCH_ARGS >>"$LOG" 2>&1
 fi
 STATUS=$?
-if [ "$STATUS" -ne 0 ]; then
+if [ "$STATUS" -eq 3 ]; then
+  /usr/bin/osascript -e 'display notification "T3 Code is running without extensions. Quit it and open T3 Code+ again to load them." with title "T3 Code+"' >/dev/null 2>&1
+elif [ "$STATUS" -ne 0 ]; then
   /usr/bin/osascript -e 'display notification "Extensions were not loaded. See ~/Library/Logs/t3ext.log" with title "T3 Code+"' >/dev/null 2>&1
 fi
 exit "$STATUS"

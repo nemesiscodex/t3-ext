@@ -3,12 +3,11 @@
 # t3-extensions
 
 > [!WARNING]
-> **Stopped working on 25 Nov 2026. Do not use.**
-> T3 Code now ships with the Electron fuse `EnableNodeCliInspectArguments` turned off ([pingdotgg/t3code#43039](https://github.com/pingdotgg/t3code/pull/43039), commit [`cca1e3e`](https://github.com/pingdotgg/t3code/commit/cca1e3e1e7)). t3-extensions loads its host through the Node inspector, so it can no longer attach to the official app, and no setting on your Mac can turn the fuse back on.
+> **T3 Code builds from 25 Nov 2026 on need the patch route.** T3 Code now ships with the Electron fuse `EnableNodeCliInspectArguments` turned off ([pingdotgg/t3code#43039](https://github.com/pingdotgg/t3code/pull/43039), commit [`cca1e3e`](https://github.com/pingdotgg/t3code/commit/cca1e3e1e7)). That closes the debugger t3-extensions normally uses, so on those builds extensions load only if you opt in to [the patch route](#the-patch-route), which edits one file inside the installed T3 Code. If a later T3 Code turns the fuse back on, t3-extensions goes back to the debugger by itself.
 
-Add your own features to [T3 Code](https://t3.codes) ([source](https://github.com/pingdotgg/t3code)) on macOS, without forking it and without changing the installed app.
+Add your own features to [T3 Code](https://t3.codes) ([source](https://github.com/pingdotgg/t3code)) on macOS, without forking it.
 
-An extension is a folder with some CSS, some JavaScript, or both. You drop it in `~/.t3/extensions`, and it runs inside the official T3 Code you already use, which keeps its auto-updates and its code signature. An **Extensions** menu and an **Extensions** item in Settings let you turn extensions on or off, add them, and remove them.
+An extension is a folder with some CSS, some JavaScript, or both. You drop it in `~/.t3/extensions`, and it runs inside the official T3 Code you already use, which keeps its auto-updates. An **Extensions** menu and an **Extensions** item in Settings let you turn extensions on or off, add them, and remove them.
 
 ![Extension manager](docs/manager.png)
 
@@ -46,7 +45,9 @@ node bin/t3ext.cjs install-launcher
 
 This builds a small app, **T3 Code+**, in `~/Applications`. From now on, open T3 Code+ (from Spotlight, or pin it to the Dock) instead of T3 Code. The launcher refers to this checkout by its path, so keep it where you cloned it.
 
-The commands look for `/Applications/T3 Code (Nightly).app`. If your T3 Code is somewhere else or has another name, add `--app "/Applications/<name>.app"` to every command.
+The commands use the first of `/Applications/T3 Code (Nightly).app`, `/Applications/T3 Code (Beta).app` and `/Applications/T3 Code.app` that is installed. If your T3 Code is somewhere else or has another name, add `--app "/Applications/<name>.app"` to every command.
+
+If `node bin/t3ext.cjs status` shows `inspect fuse off`, your T3 Code is a build from 25 Nov 2026 on. Read [the patch route](#the-patch-route), then run `node bin/t3ext.cjs patch`, quit T3 Code and open it again.
 
 Try an example:
 
@@ -98,12 +99,49 @@ Getting code into the main process is the hard part. After that, the host adds e
 
 | | |
 | --- | --- |
-| ✗ **Editing the app's files** | macOS checks the code signature of the files on disk. If one byte changes, macOS says the app "is damaged and can't be opened". |
-| ✓ **Adding code in memory** | The signature covers the files, not what the app loads while it runs. The files never change, so the signature stays valid. |
-| ✓ **The app allows the debugger** | Electron has build-time switches, called [fuses](https://www.electronjs.org/docs/latest/tutorial/fuses). One of them allows the debugger flags, and T3 Code ships with it on. The launcher checks it before doing anything. |
+| ✓ **Adding code in memory** | The code signature covers the files, not what the app loads while it runs. The files never change, so the signature stays valid. |
+| ✓ **The app allows the debugger** | Electron has build-time switches, called [fuses](https://www.electronjs.org/docs/latest/tutorial/fuses). One of them allows the debugger flags. T3 Code shipped with it on until 25 Nov 2026. The launcher checks it before doing anything. |
 | ✓ **Same user, same Mac** | Your own programs can start your apps with flags and send them signals. No admin rights and no exploit are needed. |
 
-**The catch:** this works only while T3 Code keeps that fuse on. If an update turns it off, T3 Code opens normally without extensions, and the launcher tells you why. It also means any program that runs as you could do the same thing. Many Electron apps turn the fuse off for that reason.
+**The catch:** this works only while T3 Code keeps that fuse on. T3 Code turned it off on 25 Nov 2026, for the reason below: any program that runs as you could use the debugger the same way. On those builds, use [the patch route](#the-patch-route).
+
+## The patch route
+
+On T3 Code builds with the debugger fuse off, t3-extensions can edit T3 Code instead. It adds two lines to the top of the first file T3 Code runs, inside `T3 Code.app/Contents/Resources/app.asar`:
+
+```js
+// t3ext patch: loads the extension host from "/path/to/t3-extensions/host/index.cjs". …
+try { require("/path/to/t3-extensions/host/index.cjs").start(); } catch (error) { console.error(…); }
+```
+
+T3 Code then loads the host itself, before its own code, every time it starts: from T3 Code+, the Dock, Spotlight, a link, or its own restart after an update. No debugger port opens. The original file stays next to it as `app.asar.t3ext-original`.
+
+It is opt-in, per app:
+
+```sh
+node bin/t3ext.cjs patch     # allow it, and patch now if the fuse is off
+node bin/t3ext.cjs unpatch   # put the original back, and stop patching
+```
+
+| T3 Code's debugger fuse | You ran `patch` | What t3-extensions does |
+| --- | --- | --- |
+| on | either | uses the debugger, and leaves the app unchanged |
+| off | yes | patches the app (again after each update), and T3 Code loads extensions itself |
+| off | no | nothing; T3 Code runs without extensions, and `launch` and `attach` tell you to run `patch` |
+
+What it costs:
+
+- **Each update removes the patch.** An update replaces the whole app. `launch`, `attach` and the LaunchAgent patch the new version, but the T3 Code the update restarted runs without extensions. You get a notification to quit it and open it again, once per update.
+- **The code signature no longer matches.** `codesign --verify` reports the app as modified. macOS checks a downloaded app the first time it runs, and says an app edited before that "is damaged and can't be opened". So before editing a new version, t3-extensions runs it once, unedited, as Node. An app that already ran was not checked again (seen on macOS 26.6).
+- **It depends on two more fuses.** It works because T3 Code also ships `EnableEmbeddedAsarIntegrityValidation` and `OnlyLoadAppFromAsar` off. If T3 Code turns those on, Electron refuses the edited file, and this route stops working too.
+- **macOS may ask for permission.** Editing an app needs the **App Management** permission (System Settings > Privacy & Security) for whatever runs t3-extensions. If macOS refuses, the message says so.
+- **Not tested yet:** passkey and keychain sign-in, microphone and camera permissions, and T3 Code's auto-update on a patched app.
+
+If T3 Code will not open after patching, put the original back from Terminal:
+
+```sh
+mv "/Applications/T3 Code (Beta).app/Contents/Resources/app.asar.t3ext-original" "/Applications/T3 Code (Beta).app/Contents/Resources/app.asar"
+```
 
 [docs/internals.md](docs/internals.md) has the full details: every state the launcher handles, the costs of loading late, how the launcher knows the host is loaded, and a map of the source.
 
@@ -113,9 +151,9 @@ T3 Code is open source, so a fork is the obvious way to add features. We chose a
 
 | | Fork of T3 Code | t3-extensions |
 | --- | --- | --- |
-| **App you run** | Your own build, signed by you | The official T3 Code, unchanged |
+| **App you run** | Your own build, signed by you | The official T3 Code, unchanged, or with one file edited on [the patch route](#the-patch-route) |
 | **Updates** | You merge every T3 Code release into the fork and ship a new build | T3 Code updates itself as usual, and extensions keep working |
-| **Passkeys, keychain, auto-update** | Break unless you have T3's signing team, entitlements and provisioning profile | Keep working, because the app is still T3's |
+| **Passkeys, keychain, auto-update** | Break unless you have T3's signing team, entitlements and provisioning profile | Keep working, because the app is still T3's (not yet tested on the patch route) |
 | **macOS permissions** | A different app, so you grant microphone, camera and file access again | T3 Code keeps the permissions you already gave it |
 | **Sharing a feature** | People switch to your build, and two forks cannot be combined | People drop a folder into `~/.t3/extensions`, and any extensions can run together |
 | **Turning it off** | Reinstall the official app | Open T3 Code directly, or disable the extension |
@@ -130,15 +168,17 @@ The last row is the honest trade-off. A fork can change anything in T3 Code's so
 | `node bin/t3ext.cjs install-launcher` | Builds `~/Applications/T3 Code+.app`. Add `--dry-run` to print the files without writing them. |
 | `node bin/t3ext.cjs launch` | What T3 Code+ runs: starts T3 Code with extensions, or loads them into the running T3 Code, then brings it to the front. |
 | `node bin/t3ext.cjs attach` | Loads extensions into the running T3 Code without bringing it to the front. Does nothing if they are already loaded. |
-| `node bin/t3ext.cjs status` | Prints the T3 Code version, its pid, whether extensions are loaded, whether the fuse is on, and what is installed. It only reads. |
-| `node bin/t3ext.cjs install-agent` | Installs a LaunchAgent that loads extensions again after T3 Code updates itself. |
+| `node bin/t3ext.cjs status` | Prints the T3 Code version, its pid, whether extensions are loaded, whether the fuse is on, the patch, and what is installed. It only reads. |
+| `node bin/t3ext.cjs install-agent` | Installs a LaunchAgent that loads extensions again after T3 Code updates itself. On the patch route, it patches the new version. |
 | `node bin/t3ext.cjs uninstall-agent` | Removes that LaunchAgent. |
+| `node bin/t3ext.cjs patch` | Allows [the patch route](#the-patch-route) for this app, and patches it if its debugger fuse is off. |
+| `node bin/t3ext.cjs unpatch` | Puts T3 Code's original file back, and stops patching this app. |
 
 Run `node bin/t3ext.cjs` with no arguments for every option. Output goes to `~/Library/Logs/t3ext.log`, and you get a notification when something fails.
 
-**After an update.** When T3 Code updates itself, it restarts without extensions. Run `install-agent` once, and extensions load again by themselves after each update.
+**After an update.** When T3 Code updates itself, it restarts without extensions. Run `install-agent` once, and extensions load again by themselves after each update. On the patch route, the agent patches the new version and asks you to quit T3 Code and open it again.
 
-**Opening T3 Code another way.** If you open T3 Code from the Dock, Spotlight or a `t3code://` link, it runs without extensions. Open T3 Code+ or run `attach` to load them.
+**Opening T3 Code another way.** If you open T3 Code from the Dock, Spotlight or a `t3code://` link, it runs without extensions. Open T3 Code+ or run `attach` to load them. On the patch route, T3 Code loads them however you open it.
 
 ## Write an extension
 
@@ -267,26 +307,28 @@ The extension manager is itself an extension, in [`host/builtin/extension-manage
 ## Security
 
 - **Extensions have full access.** A `main.js` runs with the same rights as T3 Code, which can read your files and your agents' work. Install only extensions you trust, as you would with any program.
-- **The debugger is open for about a second.** While the host loads, the debugger listens on `127.0.0.1` (never the network). Another program running as your user could connect in that window. Such a program could already do worse things to your account.
-- **Nothing is installed in T3 Code.** Quit T3 Code and open it from the Dock, and it runs exactly as shipped.
+- **The debugger is open for about a second.** While the host loads, the debugger listens on `127.0.0.1` (never the network). Another program running as your user could connect in that window. Such a program could already do worse things to your account. The patch route opens no debugger.
+- **On the debugger route, nothing is installed in T3 Code.** Quit T3 Code and open it from the Dock, and it runs exactly as shipped.
+- **On the patch route, T3 Code runs this checkout's host every time it starts.** Anything that can change this checkout can run code inside T3 Code. `unpatch` makes T3 Code run as shipped again.
 
 ## Known limits
 
 - When you start T3 Code from the Dock, Spotlight, Finder or a `t3code://` link, it runs without extensions until you open T3 Code+ or run `attach`. After an auto-update, the LaunchAgent loads them, if you installed it.
 - Loading into a running T3 Code reloads each open window once, and uses the fixed debugger port 9229. If another program holds that port, `attach` names the program and stops.
 - If the launcher crashes after starting T3 and before connecting, T3 stays paused with no window. Quit it and launch again. The log says what happened.
-- If a T3 Code release turns off the `EnableNodeCliInspectArguments` fuse, extensions cannot load. `launch` then starts T3 normally, and both `launch` and `attach` report why.
+- With the `EnableNodeCliInspectArguments` fuse off (T3 Code builds from 25 Nov 2026 on), extensions load only on [the patch route](#the-patch-route). Without it, `launch` starts T3 normally, and both `launch` and `attach` report why.
 - The **Extensions** item in Settings depends on T3's settings sidebar markup. If a T3 update changes it, the **Extensions** menu still works.
 - The LaunchAgent's command is tested by hand. A real launchd trigger on a real update has not been tested.
 
 ## Uninstall
 
 ```sh
+node bin/t3ext.cjs unpatch
 node bin/t3ext.cjs uninstall-agent
 rm -rf ~/Applications/"T3 Code+.app"
 ```
 
-Optionally delete `~/.t3/extensions` and `~/.t3/extensions.json`. T3 Code itself was never changed.
+Optionally delete `~/.t3/extensions` and `~/.t3/extensions.json`. `unpatch` puts back T3 Code's original file if you used the patch route; otherwise T3 Code itself was never changed.
 
 ## Contributing
 

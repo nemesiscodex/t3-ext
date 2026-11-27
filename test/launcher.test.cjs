@@ -8,8 +8,10 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+const asar = require("../src/asar.cjs");
 const { SENTINEL, frameworkBinary } = require("../src/fuses.cjs");
 const { acquireLaunchLock, removeIfStillHeldBy, run, runningPid } = require("../src/launcher.cjs");
+const patch = require("../src/patch.cjs");
 const { killUnder, waitFor } = require("./harness.cjs");
 
 const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
@@ -25,6 +27,7 @@ function writeInspectFuse(app, bit) {
 // A stand-in for T3 Code that LaunchServices can start: a clone of this Node binary that
 // honours --inspect-brk and stays running, so nothing outside the temp dir is launched.
 // It never checks in with LaunchServices, so it never leaves the "starting" state.
+// Like Electron, it runs the "main" of Contents/Resources/app.asar when there is one.
 function fakeApp({ inspectFuse = "1" } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3ext-launcher-")));
   const app = path.join(root, "Fake T3.app");
@@ -40,7 +43,18 @@ function fakeApp({ inspectFuse = "1" } = {}) {
 </dict></plist>`,
   );
   execFileSync("cp", ["-c", process.execPath, path.join(macos, "node")]);
-  fs.writeFileSync(path.join(root, "app.js"), "setInterval(() => {}, 1000);\n");
+  fs.writeFileSync(
+    path.join(root, "app.js"),
+    `const fs = require("node:fs");
+const asar = require(${JSON.stringify(require.resolve("../src/asar.cjs"))});
+const archive = ${JSON.stringify(path.join(app, "Contents", "Resources", "app.asar"))};
+if (fs.existsSync(archive)) {
+  const main = JSON.parse(asar.readFile(archive, "package.json")).main;
+  new Function("require", asar.readFile(archive, main).toString("utf8"))(require);
+}
+setInterval(() => {}, 1000);
+`,
+  );
   fs.writeFileSync(path.join(macos, "fake"), `#!/bin/sh\nexec "$(dirname "$0")/node" "$@" ${JSON.stringify(path.join(root, "app.js"))}\n`, { mode: 0o755 });
   writeInspectFuse(app, inspectFuse);
   fs.writeFileSync(
@@ -136,6 +150,89 @@ test("attach --wait reads the fuse after waiting, so a build that arrived meanwh
   } finally {
     await cleanup(root, app)();
   }
+});
+
+// The patch route: inspect fuse off, the app opted in. The opt-in list lives under HOME.
+function patchedApp(t) {
+  const fake = fakeApp({ inspectFuse: "0" });
+  asar.build(path.join(fake.app, "Contents", "Resources", "app.asar"), {
+    "package.json": JSON.stringify({ main: "boot.cjs" }),
+    "boot.cjs": "globalThis.t3Booted = true;\n",
+  });
+  const home = path.join(fake.root, "home");
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(async () => {
+    process.env.HOME = savedHome;
+    await cleanup(fake.root, fake.app)();
+  });
+  patch.setOptedIn(fake.app, true, home);
+  return fake;
+}
+
+test("with the fuse off and the app not opted in, nothing is patched and the message says how to opt in", async (t) => {
+  const { root, app, hostEntry } = fakeApp({ inspectFuse: "0" });
+  t.after(cleanup(root, app));
+  const archive = path.join(app, "Contents", "Resources", "app.asar");
+  asar.build(archive, { "package.json": JSON.stringify({ main: "boot.cjs" }), "boot.cjs": "" });
+  const result = await run({ mode: "attach", app, hostEntry });
+  assert.deepEqual([result.kind, result.reason], ["failed", "fuse-off"]);
+  assert.match(result.message, /run: t3ext patch --app ".*Fake T3\.app"/);
+  assert.equal(patch.inspect(app).patched, false);
+});
+
+test("patch route: launch patches the app, opens it, and the app loads the host itself; a second launch finds it", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  const result = await launch({ app, hostEntry, timeoutMs: 10_000 });
+  assert.equal(result.kind, "started-patched", JSON.stringify(result));
+  assert.equal(result.pid, runningPid(app));
+  assert.equal(await hostAnswers(result.pid), true);
+  assert.deepEqual(patch.inspect(app), { main: "boot.cjs", patched: true, hostEntry, backup: true });
+  assert.deepEqual(await launch({ app, hostEntry, timeoutMs: 5000 }), { kind: "already-hosted", pid: result.pid });
+});
+
+test("patch route: attach on a stopped app patches it (an update replaced it) and starts nothing", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  assert.deepEqual(await run({ mode: "attach", app, hostEntry }), { kind: "not-running" });
+  assert.equal(patch.inspect(app).patched, true);
+  assert.equal(runningPid(app), null);
+});
+
+test("patch route: a T3 that started before the patch has to be restarted", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  const proc = await runningT3(t);
+  const result = await run({ mode: "attach", app, hostEntry, find: () => ({ pid: proc.pid, ready: true }) });
+  assert.deepEqual([result.kind, result.reason, result.pid], ["failed", "restart-needed", proc.pid], JSON.stringify(result));
+  assert.match(result.message, /started before its app\.asar was patched.*Quit T3 Code/);
+  assert.equal(patch.inspect(app).patched, true, "patched for the next start");
+});
+
+test("patch route: a T3 that started after the patch without a host reports the host as failed", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  patch.apply(app, hostEntry);
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  const proc = await runningT3(t);
+  const result = await run({ mode: "attach", app, hostEntry, find: () => ({ pid: proc.pid, ready: true }) });
+  assert.deepEqual([result.kind, result.reason], ["failed", "host-failed"], JSON.stringify(result));
+});
+
+test("patch route: attach --wait retries a patch that fails while an update swaps the bundle", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  const archive = path.join(app, "Contents", "Resources", "app.asar");
+  fs.renameSync(archive, `${archive}.away`);
+  setTimeout(() => fs.renameSync(`${archive}.away`, archive), 1500);
+  const result = await run({ mode: "attach", app, hostEntry, waitMs: 6000 });
+  assert.deepEqual(result, { kind: "not-running" });
+  assert.equal(patch.inspect(app).patched, true, "patched once the archive was back");
+});
+
+test("patch route: when patching fails, launch still opens T3 and says why", async (t) => {
+  const { app, hostEntry } = patchedApp(t);
+  fs.rmSync(path.join(app, "Contents", "Resources", "app.asar"));
+  const result = await launch({ app, hostEntry, timeoutMs: 5000 });
+  assert.deepEqual([result.kind, result.reason], ["failed", "patch-failed"]);
+  assert.match(result.message, /app\.asar does not exist/);
+  await waitFor("T3 to be opened anyway", () => runningPid(app), { timeoutMs: 10_000 });
 });
 
 // The SIGUSR1 path, on a plain Node process standing in for a running T3. LaunchServices never

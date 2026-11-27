@@ -8,6 +8,9 @@
 //   hosted    running, and the host answers on its presence socket
 // launch: stopped -> start with --inspect-brk; bare -> attach over SIGUSR1; then bring T3 forward.
 // attach: the same, except it never starts or activates T3.
+// With the inspect fuse off, an app opted in to the patch route (src/patch.cjs) is patched
+// first and then loads the host itself whenever it starts: launch just opens it. A T3 that is
+// already running without the host has to be restarted; nothing can load the host into it.
 
 const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
@@ -16,6 +19,7 @@ const net = require("node:net");
 const path = require("node:path");
 const { Cdp, targets, waitFor } = require("./cdp.cjs");
 const { readFuses } = require("./fuses.cjs");
+const patch = require("./patch.cjs");
 const { hostAnswers, userTempDir } = require("../host/presence.cjs");
 
 const HOST_ENTRY = path.join(__dirname, "..", "host", "index.cjs");
@@ -252,6 +256,92 @@ async function untilReady({ app, timeoutMs, find }, pid) {
   }
 }
 
+// The patched app loads the host as it starts, so launch only opens it and waits for the host.
+async function startPatched({ app, env, appArgs, timeoutMs, find }) {
+  openApp(app, { env, appArgs });
+  try {
+    const pid = await waitFor(
+      "the patched T3 to load the host",
+      async () => {
+        const observed = await observe(app, find);
+        return observed.state === "hosted" && observed.pid;
+      },
+      { timeoutMs, intervalMs: 250 },
+    );
+    return { kind: "started-patched", pid };
+  } catch {
+    const pid = runningPid(app, find);
+    return failed(
+      "host-failed",
+      pid,
+      `Opened ${app}${pid ? ` (pid ${pid})` : ""} from its patched app.asar, but the extension host did not answer within ${timeoutMs} ms. ` +
+        "T3 logs why to its console; check that this checkout is still where the patch points (t3ext status).",
+    );
+  }
+}
+
+// When the process started, from its elapsed time in ps ("[[dd-]hh:]mm:ss"); null when it is gone.
+function startedAtMs(pid) {
+  let elapsed;
+  try {
+    elapsed = execFileSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+  const units = [1, 60, 3600, 86400];
+  const seconds = elapsed.split(/[-:]/).reverse().reduce((total, part, i) => total + Number(part) * units[i], 0);
+  return Date.now() - seconds * 1000;
+}
+
+// Running and ready, without the host. The host answers moments after a patched T3 starts, so
+// give it a few seconds; after that, tell a T3 that started before the patch from a host that
+// failed to start.
+async function bareWhilePatched({ app }, { pid }) {
+  const answered = await waitFor("the host", () => hostAnswers(pid), { timeoutMs: 3000, intervalMs: 250 }).then(
+    () => true,
+    () => false,
+  );
+  if (answered) return null;
+  const started = startedAtMs(pid);
+  const patchedAt = fs.statSync(patch.files(app).archive).mtimeMs;
+  // ps counts whole seconds, so `started` can read up to a second late; in doubt, ask for a restart.
+  if (started !== null && started - 1000 < patchedAt) {
+    return failed(
+      "restart-needed",
+      pid,
+      `${app} (pid ${pid}) started before its app.asar was patched, so it runs without extensions. Quit T3 Code (⌘Q) and open it again: from then on it loads them itself.`,
+    );
+  }
+  return failed("host-failed", pid, `${app} (pid ${pid}) started from its patched app.asar, but the extension host is not running. T3 logs why to its console; check that this checkout is still where the patch points (t3ext status).`);
+}
+
+const PATCHED_STEPS = {
+  launch: {
+    stopped: (context) => startPatched(context),
+    starting: (context, { pid }) => untilReady(context, pid),
+    bare: (context, observed) => bareWhilePatched(context, observed),
+    hosted: (_context, { pid }) => ({ kind: "already-hosted", pid }),
+  },
+  attach: {
+    stopped: () => ({ kind: "not-running" }),
+    starting: (context, { pid }) => untilReady(context, pid),
+    bare: (context, observed) => bareWhilePatched(context, observed),
+    hosted: (_context, { pid }) => ({ kind: "already-hosted", pid }),
+  },
+};
+
+// Patches the app if it is not patched for this host yet (a T3 update replaces the archive).
+// When it cannot, launch still opens T3, without extensions.
+function ensurePatched({ app, env, appArgs, hostEntry, find }, mode) {
+  try {
+    patch.apply(app, hostEntry);
+    return null;
+  } catch (error) {
+    if (mode === "launch" && !runningPid(app, find)) openApp(app, { env, appArgs });
+    return failed("patch-failed", runningPid(app, find), `Extensions were not loaded: patching ${app} failed. ${error.message}`);
+  }
+}
+
 // Each handler returns a final result, or null to observe the instance again.
 const STEPS = {
   launch: {
@@ -339,19 +429,25 @@ async function runLocked({ app, mode, timeoutMs, env, appArgs, hostEntry, find }
   try {
     // Read right before acting: a T3 that started during --wait may be a new build with the fuse off.
     const inspectFuse = readFuses(app).fuses.EnableNodeCliInspectArguments;
-    if (inspectFuse !== "on") {
-      if (mode === "launch") openApp(app, { env, appArgs });
-      return failed(
-        "fuse-off",
-        runningPid(app, find),
-        `${app} has its EnableNodeCliInspectArguments Electron fuse ${inspectFuse}, so neither --inspect-brk nor SIGUSR1 can open its inspector. ` +
-          "t3ext cannot load extensions into this build; T3 runs normally without them.",
-      );
-    }
     const context = { app, env, appArgs, timeoutMs, hostEntry, find };
+    let steps = STEPS[mode];
+    if (inspectFuse !== "on") {
+      if (!patch.optedIn(app)) {
+        if (mode === "launch") openApp(app, { env, appArgs });
+        return failed(
+          "fuse-off",
+          runningPid(app, find),
+          `${app} has its EnableNodeCliInspectArguments Electron fuse ${inspectFuse}, so neither --inspect-brk nor SIGUSR1 can open its inspector. ` +
+            `T3 runs normally without extensions. To load them by editing the app instead, run: t3ext patch --app "${app}"`,
+        );
+      }
+      const notPatched = ensurePatched(context, mode);
+      if (notPatched) return notPatched;
+      steps = PATCHED_STEPS[mode];
+    }
     for (;;) {
       const observed = await observe(app, find);
-      const result = await STEPS[mode][observed.state](context, observed);
+      const result = await steps[observed.state](context, observed);
       if (result) return result;
     }
   } finally {
@@ -360,11 +456,13 @@ async function runLocked({ app, mode, timeoutMs, env, appArgs, hostEntry, find }
 }
 
 // Result: { kind: "started", pid, port } | { kind: "attached", pid, reloaded }
-//       | { kind: "already-hosted", pid } | { kind: "not-running" }
+//       | { kind: "started-patched", pid } | { kind: "already-hosted", pid } | { kind: "not-running" }
 //       | { kind: "failed", reason, pid, message }
 // reason: fuse-off | port-busy | no-inspector | inject-failed | inspector-open | not-ready
+//       | patch-failed | restart-needed | host-failed
 // With waitMs, attach keeps going until that deadline: T3 not running yet, T3 quitting and
-// starting again (an update relaunches it), and errors from a bundle that an update is swapping.
+// starting again (an update relaunches it), and errors (patching included) from a bundle that an
+// update is swapping.
 async function run({ app, mode, waitMs = 0, timeoutMs = 20_000, env = {}, appArgs = [], hostEntry = HOST_ENTRY, find = instance }) {
   const deadline = Date.now() + waitMs;
   try {
@@ -373,7 +471,10 @@ async function run({ app, mode, waitMs = 0, timeoutMs = 20_000, env = {}, appArg
         // Waiting for T3 to appear holds no lock, so a T3 Code+ launch meanwhile is never blocked.
         if (waitMs > 0) await waitFor("T3 to start", () => runningPid(app, find), { timeoutMs: Math.max(1, deadline - Date.now()), intervalMs: 500 }).catch(() => {});
         const result = await runLocked({ app, mode, timeoutMs, env, appArgs, hostEntry, find });
-        if (result.kind !== "not-running" || Date.now() >= deadline) return result;
+        // A patch can fail while an update is still swapping the bundle; try again until the deadline.
+        const retry = result.kind === "not-running" || result.reason === "patch-failed";
+        if (!retry || Date.now() >= deadline) return result;
+        if (result.reason === "patch-failed") await sleep(1000);
       } catch (error) {
         if (Date.now() >= deadline) throw error;
         await sleep(1000);

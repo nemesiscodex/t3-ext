@@ -23,9 +23,10 @@ The launcher starts T3 through LaunchServices (`open`), not as its own child pro
 
 ## What was tried first
 
-- **Patching `app.asar`.** Any edit inside the bundle breaks its code signature, and macOS then refuses to open the app ("is damaged and can't be opened").
+- **Patching `app.asar`.** Any edit inside the bundle breaks its code signature, and macOS refuses to open an app edited before its first run ("is damaged and can't be opened"). An app that already ran does open; that became [the patch route](#the-patch-route) once T3 turned the inspect fuse off.
 - **Re-signing the patched app.** The app uses entitlements and a provisioning profile tied to the T3 team. Without them, passkeys, keychain access and auto-update break.
 - **`NODE_OPTIONS=--require`.** Electron ignores most `NODE_OPTIONS` in packaged apps.
+- **A `Resources/app` folder next to `app.asar`.** Electron 44 looks for `app.asar` first, so the folder is never loaded.
 
 The inspector route needs no bundle edit, so updates and the signature stay intact.
 
@@ -45,7 +46,30 @@ Starting the host a second time does nothing, and the launcher checks for the ho
 
 ## The fuse
 
-Both routes need the `EnableNodeCliInspectArguments` [Electron fuse](https://www.electronjs.org/docs/latest/tutorial/fuses), which T3 Code ships turned on. It is the one thing a T3 Code update could take away. `launch` and `attach` read the fuse from the app's Electron Framework binary first. If it is off, they stop with a message that says so. Neither `--inspect-brk` nor `SIGUSR1` would open the inspector then, and a `SIGUSR1` that T3 does not handle quits it. `launch` then opens T3 Code normally, without extensions. `t3ext status` shows the fuse.
+Both routes need the `EnableNodeCliInspectArguments` [Electron fuse](https://www.electronjs.org/docs/latest/tutorial/fuses). T3 Code shipped it on until 25 Nov 2026 ([pingdotgg/t3code#43039](https://github.com/pingdotgg/t3code/pull/43039)). `launch` and `attach` read the fuse from the app's Electron Framework binary first, every time. If it is off, neither `--inspect-brk` nor `SIGUSR1` would open the inspector, and a `SIGUSR1` that T3 does not handle quits it. So they use the patch route below when the app is opted in to it. Otherwise they stop with a message that names `t3ext patch`, and `launch` opens T3 Code normally, without extensions. `t3ext status` shows the fuse.
+
+## The patch route
+
+`src/patch.cjs`, for builds with the inspect fuse off. `t3ext patch` adds the app's path to `~/Library/Application Support/t3ext/patch.json`; `unpatch` removes it. Only apps in that list are ever edited, and only while their inspect fuse is off.
+
+**The edit.** Electron starts the `main` of `Contents/Resources/app.asar`'s `package.json` (T3: `apps/desktop/dist-electron/boot.cjs`, two `require` lines). The patch prepends a comment naming the host and a `try { require("<this repo>/host/index.cjs").start() } catch …` line, so a missing checkout logs an error and T3 still starts. `src/asar.cjs` writes the new content after the archive's existing data and points that one header entry at it. Every other file keeps its bytes and offset, so `app.asar.unpacked` stays valid. When the archive has an `integrity` entry for the file, it is recomputed, though Electron checks it only with `EnableEmbeddedAsarIntegrityValidation` on.
+
+**Writing it.** The patched archive goes to `app.asar.t3ext-tmp` and is read back. The original is hard-linked to `app.asar.t3ext-original`, and the temp file is renamed over `app.asar`, so the swap is atomic and a running T3 keeps the archive it opened. Patching for another checkout starts from the original, so the line is never doubled. `unpatch` renames the original back. `EPERM` or `EACCES` (macOS App Management) gets a message that says which permission to grant.
+
+**Running it once first.** macOS checks a downloaded bundle (one with `com.apple.provenance`) the first time its code runs. If the bundle was edited before then, it shows "is damaged and can't be opened" and holds the process at `_dyld_start` until someone answers. A bundle that already ran unedited started fine after the edit, both as Node and as the app (macOS 26.6, 27 Nov 2026). So before the first edit of a bundle, `apply` runs its binary with `ELECTRON_RUN_AS_NODE=1 -e 0`. That needs the `RunAsNode` fuse on; with it off, `apply` refuses. A new version from an update is a new bundle, so it runs once again before it is edited.
+
+**Routes in `launch` and `attach`.** With the fuse off and the app opted in, they patch (if not patched for this checkout already), then act on T3's state:
+
+| T3 Code is | `launch` | `attach` |
+| --- | --- | --- |
+| not running | opens it, and waits until its host answers | does nothing |
+| still starting | waits until macOS reports it finished launching, then checks again | same |
+| running without the host | gives the host 3 s to answer, then fails: `restart-needed` (exit 3) when T3 started before `app.asar` was last written, else `host-failed` | same |
+| running with the host | brings it to the front | does nothing |
+
+"Started before" compares the process's elapsed time from `ps` (whole seconds, so a second of doubt counts as before) with the archive's modification time. The LaunchAgent and T3 Code+ show their own notification for exit 3: quit T3 Code and open it again.
+
+The tests check the edit on a real clone (`test/e2e-patch.cjs`). Passkeys, keychain items, microphone and camera permissions, and T3's own auto-update on a patched app have not been tested.
 
 ## What the host does inside T3
 
@@ -84,6 +108,8 @@ The tests check the plist and run the agent's command by hand. A real launchd tr
 | `src/launcher.cjs` | `launch` and `attach`: app state, lock, `open`, `SIGUSR1` |
 | `src/cdp.cjs` | A small Chrome DevTools Protocol client for the Node inspector |
 | `src/fuses.cjs` | Reads Electron fuses from the app's framework binary |
+| `src/patch.cjs` | The patch route: edits and restores `app.asar`, and the opt-in list |
+| `src/asar.cjs` | Reads an asar archive, and writes a copy with one file replaced |
 | `src/launcher-app.cjs` | Builds T3 Code+.app |
 | `src/agent.cjs` | Writes, loads and removes the LaunchAgent |
 | `src/pick-node.cjs` | Chooses T3's binary or your `node` to run the launcher |
@@ -96,8 +122,8 @@ The tests check the plist and run the agent's command by hand. A real launchd tr
 ## Tests
 
 ```sh
-npm test       # unit tests: registry, CLI, LaunchAgent plist, fuse reader, host presence, page.js (`ext.t3.request` included), the Thread Tree and Hide Offline Threads examples, launch race (starts a fake app)
-npm run e2e    # clones the installed app into a temp dir and drives it over CDP: test/e2e.cjs, then test/e2e-attach.cjs
+npm test       # unit tests: registry, CLI, LaunchAgent plist, fuse reader, asar patching, host presence, page.js (`ext.t3.request` included), the Thread Tree and Hide Offline Threads examples, launch race and the patch route (start a fake app)
+npm run e2e    # clones the installed app into a temp dir and drives it over CDP: test/e2e.cjs, test/e2e-attach.cjs, then test/e2e-patch.cjs
 ```
 
-The end-to-end tests never touch the installed app. Each makes an APFS clone of the app in a temp directory, isolated with its own `HOME` and `T3CODE_HOME`. `test/e2e.cjs` opens the clone through a T3 Code+ built in the temp directory, and checks the sample extension in `test/fixtures/sample` (its `ext` config and settings panel included), a `renderer.js` that throws, the menu, the manager and the settings item, then loads the seven examples and checks that none reports an error, and that `ext.t3.environments` lists the clone's own environment as connected. It then adds a git project to the clone through `ext.t3.request`, opens a new thread in it, and clicks Workspace Default's pin with real mouse events, checking the setting on the server, then clicks it again to remove it. It also calls the sample's `main.js` through `ext.main.invoke` and the real preload. The clone starts with no projects, so the sidebar checks of `page.js` run before that project exists and do not show them finding anything. `test/e2e-attach.cjs` opens the clone without the launcher, then checks `attach` (including with port 9229 taken), a second `attach`, `launch`, `status`, and the LaunchAgent's command waiting for the clone to start. When they finish, they kill every process running from the temp directory. `test/e2e.cjs` rewrites `docs/*.png`.
+The end-to-end tests never touch the installed app. Each makes an APFS clone of the app in a temp directory, isolated with its own `HOME` and `T3CODE_HOME`. They use the first T3 Code installed, or `T3EXT_E2E_APP`. `test/e2e.cjs` and `test/e2e-attach.cjs` need the inspect fuse on: when the app ships it off, they turn it on in the clone and sign the clone ad hoc, which drops T3's entitlements (the clones use `--use-mock-keychain`). `test/e2e-patch.cjs` does the opposite when needed, then runs `patch`, `launch`, an update (the original archive back) with `attach` exiting 3, a start like the Dock's, and `unpatch`, which leaves a valid signature. `test/e2e.cjs` opens the clone through a T3 Code+ built in the temp directory, and checks the sample extension in `test/fixtures/sample` (its `ext` config and settings panel included), a `renderer.js` that throws, the menu, the manager and the settings item, then loads the seven examples and checks that none reports an error, and that `ext.t3.environments` lists the clone's own environment as connected. It then adds a git project to the clone through `ext.t3.request`, opens a new thread in it, and clicks Workspace Default's pin with real mouse events, checking the setting on the server, then clicks it again to remove it. It also calls the sample's `main.js` through `ext.main.invoke` and the real preload. The clone starts with no projects, so the sidebar checks of `page.js` run before that project exists and do not show them finding anything. `test/e2e-attach.cjs` opens the clone without the launcher, then checks `attach` (including with port 9229 taken), a second `attach`, `launch`, `status`, and the LaunchAgent's command waiting for the clone to start. When they finish, they kill every process running from the temp directory. `test/e2e.cjs` rewrites `docs/*.png`.

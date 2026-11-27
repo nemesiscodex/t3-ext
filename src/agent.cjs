@@ -2,7 +2,8 @@
 
 // The LaunchAgent that re-attaches the host after T3 restarts itself (an auto-update replaces the
 // bundle, so its Info.plist changes). It runs "t3ext attach --wait", which never focuses T3 and
-// does nothing when the host is already loaded.
+// does nothing when the host is already loaded. For an app on the patch route, attach patches the
+// new bundle again; the T3 the update restarted still needs a restart (exit 3).
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -34,7 +35,9 @@ else
   "$FALLBACK_NODE" "$CLI" attach --app "$APP" --wait "$WAIT_MS"
 fi
 STATUS=$?
-if [ "$STATUS" -ne 0 ]; then
+if [ "$STATUS" -eq 3 ]; then
+  /usr/bin/osascript -e 'display notification "T3 Code updated and runs without extensions. Quit it and open it again to load them." with title "t3ext"' >/dev/null 2>&1
+elif [ "$STATUS" -ne 0 ]; then
   /usr/bin/osascript -e 'display notification "Extensions were not re-attached after T3 Code restarted. See ~/Library/Logs/t3ext.log" with title "t3ext"' >/dev/null 2>&1
 fi
 exit "$STATUS"`;

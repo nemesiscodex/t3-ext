@@ -2,11 +2,14 @@
 
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+const asar = require("../src/asar.cjs");
 const { SENTINEL, frameworkBinary } = require("../src/fuses.cjs");
+const patch = require("../src/patch.cjs");
 
 const CLI = path.join(__dirname, "..", "bin", "t3ext.cjs");
 const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
@@ -143,6 +146,79 @@ test("the agent script runs attach on T3's binary as node, falls back to the rec
   setRunAsNode("0");
   result = agent();
   assert.deepEqual(result.calls, [`fallback ${attach}`, notify], "with RunAsNode off, T3's binary is never started");
+
+  setRunAsNode("1");
+  fs.writeFileSync(stub, `#!/bin/sh\necho "app-binary $*" >> ${JSON.stringify(calls)}\n[ "$1" = "-e" ] && exit 0\nexit 3\n`, { mode: 0o755 });
+  result = agent();
+  assert.equal(result.status, 3);
+  assert.deepEqual(
+    result.calls,
+    ["app-binary -e 0", `app-binary ${attach}`, 'notify -e display notification "T3 Code updated and runs without extensions. Quit it and open it again to load them." with title "t3ext"'],
+    "exit 3 (restart needed) gets its own notification",
+  );
+});
+
+function patchableApp(t, inspectFuse) {
+  const { root, app } = fixtureApp(t);
+  const plist = path.join(app, "Contents", "Info.plist");
+  fs.writeFileSync(plist, fs.readFileSync(plist, "utf8").replace("<dict>", `<dict><key>CFBundleIdentifier</key><string>dev.t3ext.test.${crypto.randomUUID()}</string><key>CFBundleShortVersionString</key><string>1.0</string>`));
+  fs.mkdirSync(path.dirname(frameworkBinary(app)), { recursive: true });
+  fs.writeFileSync(frameworkBinary(app), Buffer.concat([SENTINEL, Buffer.from([1, 4]), Buffer.from(`100${inspectFuse}`)]));
+  const archive = path.join(app, "Contents", "Resources", "app.asar");
+  asar.build(archive, { "package.json": JSON.stringify({ main: "boot.cjs" }), "boot.cjs": "start();\n" });
+  // What patch runs once before editing the bundle, as T3's binary in Node mode.
+  fs.mkdirSync(path.join(app, "Contents", "MacOS"));
+  fs.writeFileSync(path.join(app, "Contents", "MacOS", "Fixture"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  return { root, app, archive, home: path.join(root, "home") };
+}
+
+const sha = (file) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const HOST_ENTRY = path.join(__dirname, "..", "host", "index.cjs");
+
+test("patch with the inspect fuse off patches the app; status shows it; unpatch restores it and forgets the app", (t) => {
+  const { app, archive, home } = patchableApp(t, "0");
+  const original = sha(archive);
+  const patched = runWithHome(home, "patch", "--app", app);
+  assert.equal(patched.status, 0, patched.stderr);
+  assert.match(patched.stdout, new RegExp(`Patched .*: its app\\.asar now loads ${HOST_ENTRY.replace(/[.+]/g, "\\$&")}`));
+  assert.match(patched.stdout, /Extensions load the next time T3 Code starts/);
+  assert.equal(patch.inspect(app).hostEntry, HOST_ENTRY);
+  assert.equal(patch.optedIn(app, home), true);
+
+  const again = runWithHome(home, "patch", "--app", app);
+  assert.match(again.stdout, /is already patched/);
+
+  const status = runWithHome(home, "status", "--app", app);
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /inspect fuse +off/);
+  assert.match(status.stdout, new RegExp(`patch +allowed, app\\.asar patched to load ${HOST_ENTRY.replace(/[.+]/g, "\\$&")} \\(original kept\\)`));
+
+  const unpatched = runWithHome(home, "unpatch", "--app", app);
+  assert.equal(unpatched.status, 0, unpatched.stderr);
+  assert.match(unpatched.stdout, /Restored the original app\.asar/);
+  assert.equal(sha(archive), original);
+  assert.equal(patch.optedIn(app, home), false);
+  assert.match(runWithHome(home, "status", "--app", app).stdout, /patch +not allowed, app\.asar is original/);
+  assert.match(runWithHome(home, "unpatch", "--app", app).stdout, /was not patched; nothing to restore/);
+});
+
+test("patch with the inspect fuse on only allows patching and leaves the app unchanged", (t) => {
+  const { app, archive, home } = patchableApp(t, "1");
+  const original = sha(archive);
+  const result = runWithHome(home, "patch", "--app", app);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /left it unchanged: its inspect fuse is on/);
+  assert.equal(sha(archive), original);
+  assert.equal(patch.optedIn(app, home), true);
+});
+
+test("patch refuses an app without app.asar and allows nothing", (t) => {
+  const { app, archive, home } = patchableApp(t, "0");
+  fs.rmSync(archive);
+  const result = runWithHome(home, "patch", "--app", app);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /app\.asar does not exist/);
+  assert.equal(patch.optedIn(app, home), false);
 });
 
 test("uninstall-agent --dry-run names the job and the plist without touching either", (t) => {

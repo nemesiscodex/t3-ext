@@ -8,8 +8,12 @@ const agent = require("../src/agent.cjs");
 const { readFuses } = require("../src/fuses.cjs");
 const launcher = require("../src/launcher.cjs");
 const launcherApp = require("../src/launcher-app.cjs");
+const patch = require("../src/patch.cjs");
 
-const DEFAULT_APP = "/Applications/T3 Code (Nightly).app";
+const KNOWN_APPS = ["/Applications/T3 Code (Nightly).app", "/Applications/T3 Code (Beta).app", "/Applications/T3 Code.app"];
+const DEFAULT_APP = KNOWN_APPS.find((app) => fs.existsSync(app)) ?? KNOWN_APPS[0];
+// Exit status of launch and attach when T3 runs without extensions until it is restarted.
+const RESTART_NEEDED = 3;
 const USAGE = `Usage:
   t3ext launch [--app <path>] [--env KEY=VALUE]... [--timeout <ms>] [-- <app args>]
       Start T3 Code with extensions, or load them into the running T3 Code. Brings it to the front.
@@ -26,8 +30,15 @@ const USAGE = `Usage:
       T3 Code's Info.plist changes, which is what an auto-update does.
   t3ext uninstall-agent [--dry-run]
       Unload and remove that LaunchAgent.
+  t3ext patch [--app <path>]
+      For T3 Code builds with the inspect fuse off: allow t3ext to edit the app's app.asar so
+      T3 loads extensions itself whenever it starts. Patches now if the fuse is off; launch and
+      attach patch again after an update. The original is kept as ${patch.BACKUP_NAME}.
+  t3ext unpatch [--app <path>]
+      Put the original app.asar back and stop patching this app.
 
---app defaults to "${DEFAULT_APP}".`;
+launch and attach exit ${RESTART_NEEDED} when T3 Code has to be restarted to load extensions.
+--app defaults to the first installed of: ${KNOWN_APPS.map((app) => `"${app}"`).join(", ")}.`;
 
 function parseArgs(argv) {
   const options = { command: argv[0], app: DEFAULT_APP, env: {}, appArgs: [], timeoutMs: 20_000, waitMs: 0, dest: undefined, dryRun: false };
@@ -70,6 +81,7 @@ const SUCCESS = {
     started: ({ pid, port }, app) => `Started ${app} (pid ${pid}) with the extension host. Inspector 127.0.0.1:${port} closed.`,
     attached: ({ pid, reloaded }, app) => `Loaded the extension host into the running ${app} (pid ${pid}) and reloaded ${reloaded} window(s); brought it to the front. Inspector 127.0.0.1:${launcher.SIGNAL_PORT} closed.`,
     "already-hosted": ({ pid }, app) => `${app} is already running (pid ${pid}) with the extension host; brought it to the front.`,
+    "started-patched": ({ pid }, app) => `Started ${app} (pid ${pid}); its patched app.asar loaded the extension host.`,
   },
   attach: {
     attached: ({ pid, reloaded }, app) => `Loaded the extension host into ${app} (pid ${pid}) and reloaded ${reloaded} window(s). Inspector 127.0.0.1:${launcher.SIGNAL_PORT} closed.`,
@@ -83,13 +95,29 @@ async function drive(mode, options) {
   const stamp = new Date().toISOString();
   if (result.kind === "failed") {
     console.error(`${stamp} ${result.message}`);
-    return 1;
+    return result.reason === "restart-needed" ? RESTART_NEEDED : 1;
   }
   console.log(`${stamp} ${SUCCESS[mode][result.kind](result, options.app, options)}`);
   return 0;
 }
 
 const yesNo = (value) => (value ? "yes" : "no");
+
+function patchStatus(app) {
+  const allowed = patch.optedIn(app) ? "allowed" : "not allowed";
+  try {
+    const state = patch.inspect(app);
+    if (!state.patched) return `${allowed}, app.asar is original`;
+    const missing = fs.existsSync(state.hostEntry) ? "" : ", which does not exist";
+    return `${allowed}, app.asar patched to load ${state.hostEntry}${missing} (original ${state.backup ? "kept" : "MISSING"})`;
+  } catch (error) {
+    return `${allowed}, unreadable (${error.message})`;
+  }
+}
+
+function fuseOf(app) {
+  return readFuses(app).fuses.EnableNodeCliInspectArguments;
+}
 
 const commands = {
   launch: (options) => drive("launch", options),
@@ -111,6 +139,7 @@ const commands = {
       ["running", pid ? `yes (pid ${pid}${state === "starting" ? ", still starting" : ""})` : "no"],
       ["host loaded", pid ? yesNo(state === "hosted") : "no (not running)"],
       ["inspect fuse", fuse],
+      ["patch", patchStatus(app)],
       ["agent installed", `${yesNo(agentState.installed)}${agentState.installed || agentState.loaded ? ` (${agentState.loaded ? "loaded" : "not loaded"} in launchd)` : ""}`],
       ["launcher installed", fs.existsSync(launcherBundle) ? `yes (${launcherBundle})` : "no"],
     ];
@@ -153,6 +182,33 @@ const commands = {
     }
     agent.uninstall(planned);
     console.log(`Unloaded ${agent.LABEL} and removed ${planned.plist}.`);
+    return 0;
+  },
+  async patch({ app }) {
+    requireApp(app);
+    patch.inspect(app);
+    patch.setOptedIn(app, true);
+    const fuse = fuseOf(app);
+    if (fuse === "on") {
+      console.log(
+        `Allowed patching ${app}, but left it unchanged: its inspect fuse is on, so launch and attach use the debugger. ` +
+          "If an update turns the fuse off, they patch the app then.",
+      );
+      return 0;
+    }
+    const { changed } = patch.apply(app, launcher.HOST_ENTRY);
+    const original = path.join(app, "Contents", "Resources", patch.BACKUP_NAME);
+    console.log(changed ? `Patched ${app}: its app.asar now loads ${launcher.HOST_ENTRY}. The original is ${original}.` : `${app} is already patched to load ${launcher.HOST_ENTRY}.`);
+    const { state, pid } = await launcher.observe(app).catch(() => ({}));
+    if (pid && state !== "hosted") console.log(`T3 Code (pid ${pid}) is running without extensions. Quit it (⌘Q) and open it again to load them.`);
+    else if (!pid) console.log("Extensions load the next time T3 Code starts, from T3 Code+, the Dock or anywhere else.");
+    return 0;
+  },
+  async unpatch({ app }) {
+    requireApp(app);
+    patch.setOptedIn(app, false);
+    const { changed } = patch.restore(app);
+    console.log(changed ? `Restored the original app.asar of ${app}. Quit T3 Code and open it again to run it as shipped.` : `${app} was not patched; nothing to restore.`);
     return 0;
   },
 };

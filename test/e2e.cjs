@@ -12,7 +12,7 @@ const path = require("node:path");
 const h = require("./harness.cjs");
 const { runningPid } = require("../src/launcher.cjs");
 
-const SOURCE_APP = process.env.T3EXT_E2E_APP ?? "/Applications/T3 Code (Nightly).app";
+const SOURCE_APP = h.sourceApp();
 const ROOT = path.join(__dirname, "..");
 const CLI = path.join(ROOT, "bin", "t3ext.cjs");
 const DOCS = path.join(ROOT, "docs");
@@ -175,8 +175,9 @@ async function main() {
   console.log(`# work dir ${dir}`);
   try {
     const app = h.cloneApp(SOURCE_APP, dir);
+    const resigned = h.enableInspectFuse(app);
     execFileSync("codesign", ["--verify", "--deep", "--strict", app]);
-    step("the clone keeps a valid code signature (nothing in the bundle is modified)");
+    step(resigned ? `${SOURCE_APP} ships the inspect fuse off: the clone has it on, with a valid ad hoc signature` : "the clone keeps a valid code signature (nothing in the bundle is modified)");
 
     const home = path.join(dir, "home");
     const fakeHome = path.join(dir, "fakehome");
