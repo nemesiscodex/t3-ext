@@ -46,7 +46,11 @@ async function main() {
     fs.symlinkSync(path.join(__dirname, "fixtures", "sample"), path.join(home, "extensions", "sample"));
     const env = { ...process.env, HOME: fakeHome };
     delete env.ELECTRON_RUN_AS_NODE;
-    const cli = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env });
+    // Like T3 Code+ and the LaunchAgent, run the CLI on the app's own binary as Node, whose fs
+    // treats app.asar as a folder unless the CLI turns that off.
+    const executable = execFileSync("plutil", ["-extract", "CFBundleExecutable", "raw", path.join(app, "Contents", "Info.plist")], { encoding: "utf8" }).trim();
+    const appNode = path.join(app, "Contents", "MacOS", executable);
+    const cli = (...args) => spawnSync(appNode, [CLI, ...args], { encoding: "utf8", env: { ...env, ELECTRON_RUN_AS_NODE: "1" } });
     const appEnv = ["--env", `HOME=${fakeHome}`, "--env", `T3CODE_HOME=${home}`, "--env", "T3CODE_DISABLE_AUTO_UPDATE=1"];
     const openLikeDock = (port) => execFileSync("open", ["-a", app, ...appEnv, "--args", `--remote-debugging-port=${port}`, "--use-mock-keychain"], { env });
     const quit = async () => {

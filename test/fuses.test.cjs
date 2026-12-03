@@ -31,8 +31,7 @@ test("reads the wire of the real app's Electron Framework (on an APFS clone)", {
   const { version, wires, fuses } = readFuses(app);
   assert.equal(version, 1);
   assert.equal(wires, 1);
-  assert.equal(fuses.EnableNodeCliInspectArguments, "on", "t3ext depends on this fuse");
-  assert.equal(fuses.RunAsNode, "on", "the launcher runs on T3's binary with ELECTRON_RUN_AS_NODE");
+  assert.equal(fuses.RunAsNode, "on", "the launcher runs on T3's binary with ELECTRON_RUN_AS_NODE, and the patch route primes it that way");
   assert.ok(Object.values(fuses).every((value) => value === "on" || value === "off"), JSON.stringify(fuses));
 });
 

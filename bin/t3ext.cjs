@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 "use strict";
 
+// T3 Code+ and the LaunchAgent run this CLI on T3's own binary as Node. Electron's fs there
+// treats every *.asar as a folder, so reading app.asar's raw bytes (the patch route) fails with
+// "ENOENT,  not found in …/app.asar". t3ext never reads inside an archive through fs.
+process.noAsar = true;
+
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
